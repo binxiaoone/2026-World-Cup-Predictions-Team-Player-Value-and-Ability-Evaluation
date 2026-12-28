@@ -11,7 +11,7 @@ import http from "node:http";
 const UPSTREAM = process.env.UPSTREAM || "https://archiveofourown.org";
 const PORT = Number(process.env.PORT || 10000);
 const PRIMARY_TIMEOUT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS || 8000);
-const RELAY_TIMEOUT_MS = Number(process.env.RELAY_TIMEOUT_MS || 18000);
+const RELAY_TIMEOUT_MS = Number(process.env.RELAY_TIMEOUT_MS || 20000);
 const CACHE_TTL_MS = Number(process.env.CACHE_TTL_MS || 30 * 60 * 1000);
 const STALE_TTL_MS = 6 * 60 * 60 * 1000;
 const CACHE_MAX_ENTRIES = 500;
@@ -153,36 +153,47 @@ const server = http.createServer(async (req, res) => {
     body = Buffer.concat(chunks);
   }
 
-  // 3) 回源：主通道 8s → 失败/限流 → 中继站 18s
+  // 3) 回源：GET/HEAD 走「并行竞速」——主通道(8s) 与 中继站(20s) 同时发，谁先回 200 用谁；
+  //    多个出口同时试，AO3 间歇性限流某一家时另一家往往能通，且不用把超时相加。
   const init = { method: req.method, headers: { ...headers, referer: `${UPSTREAM}/` }, body, redirect: "manual" };
   let upstream = null;
   let fromRelay = false;
   let lastErr = "";
 
-  const channels = req.method === "GET" || req.method === "HEAD"
+  const isRead = req.method === "GET" || req.method === "HEAD";
+  const channels = isRead
     ? [{ base: UPSTREAM, ms: PRIMARY_TIMEOUT_MS, relay: false },
        ...RELAY_BASES.map((b) => ({ base: b, ms: RELAY_TIMEOUT_MS, relay: true }))]
     : [{ base: UPSTREAM, ms: PRIMARY_TIMEOUT_MS, relay: false }];
 
-  for (const ch of channels) {
-    try {
+  if (isRead && channels.length > 1) {
+    const racers = channels.map(async (ch) => {
       const r = await fetchVia(ch.base, `${url.pathname}${url.search}`, init, ch.ms, req.method);
-      if (RETRYABLE.has(r.status)) {
-        lastErr = `HTTP ${r.status}`;
-        // 中继通道返回的内容可能带自己的域名，下面统一改写到本镜像
-        if (!ch.relay) continue;
-        // 中继也失败：如果是最后一个通道，就用它（状态码保留但会被改写页替换）
-        if (ch.relay) { upstream = r; fromRelay = true; break; }
-      }
-      upstream = r;
-      fromRelay = ch.relay;
-      break;
+      if (RETRYABLE.has(r.status)) throw new Error(`HTTP ${r.status}`);
+      return { r, relay: ch.relay };
+    });
+    try {
+      const win = await Promise.any(racers);
+      upstream = win.r;
+      fromRelay = win.relay;
     } catch (e) {
-      lastErr = e.message;
+      lastErr = (e && e.errors ? e.errors.map((x) => x.message).join(" / ") : e.message) || "all channels failed";
+    }
+  } else {
+    for (const ch of channels) {
+      try {
+        const r = await fetchVia(ch.base, `${url.pathname}${url.search}`, init, ch.ms, req.method);
+        if (RETRYABLE.has(r.status)) { lastErr = `HTTP ${r.status}`; continue; }
+        upstream = r;
+        fromRelay = ch.relay;
+        break;
+      } catch (e) {
+        lastErr = e.message;
+      }
     }
   }
 
-  if (!upstream || (RETRYABLE.has(upstream.status) && !fromRelay)) {
+  if (!upstream) {
     if (stale) {
       return send(res, stale.status, { ...stale.headers, "x-mirror-cache": "STALE", "cache-control": "no-store" }, stale.body);
     }
