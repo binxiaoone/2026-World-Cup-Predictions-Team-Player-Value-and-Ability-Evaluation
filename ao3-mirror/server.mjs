@@ -1,21 +1,25 @@
 // AO3 只读反代 — Render 免费 Web Service 版（Node 18+，零依赖）
 //
-// 针对「老是超时」做的四处改动：
-//   1. 单次回源 12s → 20s，且总预算 27s 内允许自动重试一次（AO3 偶尔 7–13s 才回）
-//   2. 回源失败时先吐**过期缓存**（stale-if-error，最长 6 小时），不再直接 503
-//   3. 缓存 TTL 30 分钟、500 条；命中率更高
-//   4. 自带 keeplive：Render 免费实例 15 分钟无流量会休眠，这里每 10 分钟自 ping 一次
-//      （用 RENDER_EXTERNAL_URL，Render 会注入；本地/别处不设就不启用）
-//   5. 同源 302（如 ?view_adult=true）内部跟随，少一次往返
+// 两个出口：主通道直连 AO3（8s），失败/限流则改用「中继站」（Netlify 反代站）再取一次（18s）
+// 总耗时上限 ~26s，避免被 Render 边缘掐断。中继站是同一个代码的另一套出口 IP，
+// 因为 AO3（Cloudflare）对数据中心 IP 是间歇性限流：同一请求这家 429、那家可能通。
+//
+// 其余：30 分钟内存缓存（500 条）、过期缓存兜底（stale-if-error 6h）、
+//      同源 302 内部跟随、10 分钟自 ping 保活（防 Render 15 分钟休眠）。
 import http from "node:http";
 
 const UPSTREAM = process.env.UPSTREAM || "https://archiveofourown.org";
 const PORT = Number(process.env.PORT || 10000);
-const TIMEOUT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS || 20000);
-const TOTAL_BUDGET_MS = Number(process.env.TOTAL_BUDGET_MS || 27000);
+const PRIMARY_TIMEOUT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS || 8000);
+const RELAY_TIMEOUT_MS = Number(process.env.RELAY_TIMEOUT_MS || 18000);
 const CACHE_TTL_MS = Number(process.env.CACHE_TTL_MS || 30 * 60 * 1000);
 const STALE_TTL_MS = 6 * 60 * 60 * 1000;
 const CACHE_MAX_ENTRIES = 500;
+
+// 中继站：另一个免费出口（Netlify 反代站）。可用环境变量 RELAY_BASES 覆盖/追加（逗号分隔）。
+const DEFAULT_RELAYS = ["https://ao3-read-1798425487.netlify.app"];
+const RELAY_BASES = (process.env.RELAY_BASES || DEFAULT_RELAYS.join(","))
+  .split(",").map((s) => s.trim()).filter(Boolean);
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -76,49 +80,41 @@ function send(res, status, headers, body) {
   res.end(body);
 }
 
-// 回源：预算内重试一次；同源 302 内部跟随（最多 2 跳）
-async function fetchUpstream(initialUrl, init, method) {
-  const deadline = Date.now() + TOTAL_BUDGET_MS;
-  let url = initialUrl;
+const RETRYABLE = new Set([429, 500, 502, 503, 504]);
+
+// 单个出口：一次请求 + 同源 302 内部跟随（最多 2 跳）
+async function fetchVia(base, pathAndQuery, init, timeoutMs, method) {
+  const deadline = Date.now() + timeoutMs;
+  let url = `${base}${pathAndQuery}`;
   let hops = 0;
-  let lastErr = "";
-
-  for (let attempt = 1; attempt <= 2; attempt++) {
+  for (;;) {
     const remain = deadline - Date.now();
-    if (remain < 1000) { lastErr = lastErr || "budget exhausted"; break; }
+    if (remain < 800) throw new Error("timeout");
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), Math.min(TIMEOUT_MS, remain));
+    const timer = setTimeout(() => ctrl.abort(), remain);
+    let r;
     try {
-      let r = await fetch(url, { ...init, signal: ctrl.signal });
-      clearTimeout(timer);
-
-      // 同源 302/301 内部跟随（例如作品页的 ?view_adult=true）
-      if ([301, 302, 303, 307, 308].includes(r.status) && method === "GET" && hops < 2) {
-        const loc = r.headers.get("location") || "";
-        try {
-          const u2 = new URL(loc, url);
-          if (u2.hostname.endsWith("archiveofourown.org")) {
-            hops++;
-            url = u2.toString();
-            continue;
-          }
-        } catch { /* 非绝对 URL，忽略 */ }
-      }
-
-      // 429/5xx 视为可重试
-      if ([429, 500, 502, 503, 504].includes(r.status) && attempt === 1) {
-        lastErr = `HTTP ${r.status}`;
-        await new Promise((x) => setTimeout(x, 600));
-        continue;
-      }
-      return r;
+      r = await fetch(url, { ...init, signal: ctrl.signal });
     } catch (e) {
       clearTimeout(timer);
-      lastErr = e.name === "AbortError" ? `超时 ${TIMEOUT_MS}ms` : e.message;
-      if (attempt === 1) await new Promise((x) => setTimeout(x, 400));
+      throw new Error(e.name === "AbortError" ? `超时 ${timeoutMs}ms` : e.message);
     }
+    clearTimeout(timer);
+
+    if ([301, 302, 303, 307, 308].includes(r.status) && method === "GET" && hops < 2) {
+      const loc = r.headers.get("location") || "";
+      try {
+        const next = new URL(loc, url);
+        const host = next.hostname;
+        if (host.endsWith("archiveofourown.org") || RELAY_BASES.some((b) => next.origin === new URL(b).origin)) {
+          hops++;
+          url = next.toString();
+          continue;
+        }
+      } catch { /* 非绝对 URL，直接返回给浏览器改写 */ }
+    }
+    return r;
   }
-  throw new Error(lastErr || "upstream failed");
 }
 
 const server = http.createServer(async (req, res) => {
@@ -131,7 +127,7 @@ const server = http.createServer(async (req, res) => {
 
   const key = `${req.method} ${url.pathname}${url.search}`;
 
-  // 1) 缓存：未过期直接给；过期了先记下，回源失败时兜底
+  // 1) 缓存
   let stale = null;
   if (req.method === "GET") {
     const c = cacheGet(key);
@@ -149,7 +145,6 @@ const server = http.createServer(async (req, res) => {
   headers["user-agent"] = UA;
   headers["accept"] = headers["accept"] || "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
   headers["accept-language"] = headers["accept-language"] || "zh-CN,zh;q=0.9,en;q=0.8";
-  headers["referer"] = `${UPSTREAM}/`;
 
   let body = null;
   if (!["GET", "HEAD"].includes(req.method)) {
@@ -158,21 +153,41 @@ const server = http.createServer(async (req, res) => {
     body = Buffer.concat(chunks);
   }
 
-  // 3) 回源
-  let upstream;
-  try {
-    upstream = await fetchUpstream(`${UPSTREAM}${url.pathname}${url.search}`, {
-      method: req.method,
-      headers,
-      body,
-      redirect: "manual",
-    }, req.method);
-  } catch (e) {
+  // 3) 回源：主通道 8s → 失败/限流 → 中继站 18s
+  const init = { method: req.method, headers: { ...headers, referer: `${UPSTREAM}/` }, body, redirect: "manual" };
+  let upstream = null;
+  let fromRelay = false;
+  let lastErr = "";
+
+  const channels = req.method === "GET" || req.method === "HEAD"
+    ? [{ base: UPSTREAM, ms: PRIMARY_TIMEOUT_MS, relay: false },
+       ...RELAY_BASES.map((b) => ({ base: b, ms: RELAY_TIMEOUT_MS, relay: true }))]
+    : [{ base: UPSTREAM, ms: PRIMARY_TIMEOUT_MS, relay: false }];
+
+  for (const ch of channels) {
+    try {
+      const r = await fetchVia(ch.base, `${url.pathname}${url.search}`, init, ch.ms, req.method);
+      if (RETRYABLE.has(r.status)) {
+        lastErr = `HTTP ${r.status}`;
+        // 中继通道返回的内容可能带自己的域名，下面统一改写到本镜像
+        if (!ch.relay) continue;
+        // 中继也失败：如果是最后一个通道，就用它（状态码保留但会被改写页替换）
+        if (ch.relay) { upstream = r; fromRelay = true; break; }
+      }
+      upstream = r;
+      fromRelay = ch.relay;
+      break;
+    } catch (e) {
+      lastErr = e.message;
+    }
+  }
+
+  if (!upstream || (RETRYABLE.has(upstream.status) && !fromRelay)) {
     if (stale) {
       return send(res, stale.status, { ...stale.headers, "x-mirror-cache": "STALE", "cache-control": "no-store" }, stale.body);
     }
     return send(res, 503, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
-      fallbackHtml(origin, `${url.pathname}${url.search}`, e.message));
+      fallbackHtml(origin, `${url.pathname}${url.search}`, lastErr || "upstream failed"));
   }
 
   // 4) 响应头
@@ -180,14 +195,18 @@ const server = http.createServer(async (req, res) => {
   upstream.headers.forEach((v, k) => {
     if (!STRIP_RESPONSE.has(k.toLowerCase())) outHeaders[k] = v;
   });
-  outHeaders["x-mirror-of"] = "archiveofourown.org";
+  outHeaders["x-mirror-of"] = fromRelay ? "relay" : "archiveofourown.org";
   const ct = (outHeaders["content-type"] || "").toLowerCase();
   const isHtml = ct.includes("text/html");
   const cacheable = req.method === "GET" && upstream.status === 200 && isHtml;
   outHeaders["cache-control"] = cacheable ? "public, max-age=1800" : "no-store";
 
   const loc = outHeaders["location"];
-  if (loc) outHeaders["location"] = loc.replace(/https?:\/\/(?:www\.)?archiveofourown\.org/gi, origin);
+  if (loc) {
+    outHeaders["location"] = loc
+      .replace(/https?:\/\/(?:www\.)?archiveofourown\.org/gi, origin)
+      .replace(new RegExp(RELAY_BASES.map((b) => b.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g"), origin);
+  }
 
   // 5) 响应体
   if (!isHtml) {
@@ -196,15 +215,18 @@ const server = http.createServer(async (req, res) => {
     return send(res, upstream.status, { ...outHeaders, "x-mirror-cache": "MISS" }, buf);
   }
 
-  const text = rewriteHtml(await upstream.text(), origin);
+  let text = await upstream.text();
+  // 中继站返回的 HTML 里可能带它自己的域名，也一并改回本镜像
+  for (const b of RELAY_BASES) text = text.split(b).join(origin);
+  text = rewriteHtml(text, origin);
   const buf = Buffer.from(text, "utf8");
   if (cacheable) cachePut(key, { status: upstream.status, headers: outHeaders, body: buf, expires: Date.now() + CACHE_TTL_MS });
   send(res, upstream.status, { ...outHeaders, "x-mirror-cache": "MISS" }, buf);
 });
 
-server.listen(PORT, () => console.log(`[ao3-mirror] listening on ${PORT} -> ${UPSTREAM}`));
+server.listen(PORT, () => console.log(`[ao3-mirror] listening on ${PORT} -> ${UPSTREAM} (relays: ${RELAY_BASES.join(", ")})`));
 
-// —— 保活：Render 免费实例 15 分钟无请求会休眠，这里每 10 分钟自 ping 一次 ——
+// 保活：Render 免费实例 15 分钟无请求会休眠
 const selfUrl = process.env.RENDER_EXTERNAL_URL;
 if (selfUrl) {
   const ping = () => fetch(`${selfUrl}/healthz`, { headers: { "user-agent": "ao3-mirror-keepalive" } }).catch(() => {});
