@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: ao3-mirror
+    runtime: node
+    plan: free
+    buildCommand: ""
+    startCommand: "node server.mjs"
+    healthCheckPath: /healthz
+    envVars:
+      - key: UPSTREAM_TIMEOUT_MS
+        value: "12000"
