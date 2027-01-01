@@ -7,6 +7,9 @@
 // 其余：30 分钟内存缓存（500 条）、过期缓存兜底（stale-if-error 6h）、
 //      同源 302 内部跟随、10 分钟自 ping 保活（防 Render 15 分钟休眠）。
 import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
 
 const UPSTREAM = process.env.UPSTREAM || "https://archiveofourown.org";
 const PORT = Number(process.env.PORT || 10000);
@@ -36,6 +39,83 @@ const STRIP_RESPONSE = new Set([
 ]);
 
 const cache = new Map();
+
+// ── 访问日志（默认关闭）──────────────────────────────────────────
+// LOG_ADMIN_TOKEN：开启日志查看接口及其 Bearer 口令（至少 16 字符）。
+// LOG_FILE：JSONL 文件位置；Render 免费实例的磁盘不是永久存储，实例重建会丢。
+// LOG_MAX_BYTES：单文件上限，超过后轮换成 .1 备份，只保留两份。
+const LOG_ADMIN_TOKEN = process.env.LOG_ADMIN_TOKEN || "";
+const LOG_FILE = process.env.LOG_FILE || "/tmp/ao3-access.jsonl";
+const LOG_MAX_BYTES = Number(process.env.LOG_MAX_BYTES || 4 * 1024 * 1024);
+let logQueue = Promise.resolve();
+
+function jsonlWrite(line) {
+  logQueue = logQueue.then(async () => {
+    try {
+      const st = await fs.promises.stat(LOG_FILE).catch(() => null);
+      if (st && st.size >= LOG_MAX_BYTES) {
+        await fs.promises.rename(LOG_FILE, `${LOG_FILE}.1`).catch(() => {});
+      }
+      await fs.promises.appendFile(LOG_FILE, line, "utf8");
+    } catch (e) {
+      console.error("[ao3-mirror] log write failed:", e.message);
+    }
+  });
+  return logQueue;
+}
+
+function safeTokenEqual(given, want) {
+  if (!given || !want) return false;
+  const a = Buffer.from(given), b = Buffer.from(want);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function trustedClientIp(req) {
+  // Render 在边缘填充 x-forwarded-for，最左侧是客户端；不要把原始用户伪造值写进日志。
+  // 如果部署在别的/直连环境，这个假设需要再改；默认只信 Render 的代理头。
+  const h = req.headers;
+  const raw = String(h["x-forwarded-for"] || h["x-real-ip"] || "").split(",")[0].trim();
+  return raw || req.socket.remoteAddress || "";
+}
+
+function recordAccess(req, url, status, startedAt, extra = {}) {
+  if (!LOG_ADMIN_TOKEN) return; // 默认关闭
+  if (req.headers["user-agent"] === "ao3-mirror-keepalive") return; // 不记录自身的保活探针
+  const rec = {
+    ts: new Date().toISOString(),
+    ip: trustedClientIp(req),
+    method: req.method,
+    path: url.pathname,
+    // 工作搜索词等 query 可能含用户输入，日志本身只保存在受保护的存储里；
+    // 如果不想保存 query，把 LOG_QUERY 设为 0。
+    query: process.env.LOG_QUERY === "0" ? undefined : url.search,
+    status,
+    ms: Date.now() - startedAt,
+    referer: req.headers.referer || "",
+    ua: String(req.headers["user-agent"] || "").slice(0, 300),
+    ...extra,
+  };
+  jsonlWrite(JSON.stringify(rec) + "\n");
+}
+
+async function readRecentLogs(url) {
+  const since = Number(url.searchParams.get("since_ms") || 0);
+  const limit = Math.min(Math.max(Number(url.searchParams.get("limit") || 100), 1), 1000);
+  const chunks = [];
+  for (const p of [`${LOG_FILE}.1`, LOG_FILE]) {
+    try { chunks.push(await fs.promises.readFile(p, "utf8")); } catch { /* 文件不存在 */ }
+  }
+  const out = [];
+  for (const line of chunks.join("").split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const rec = JSON.parse(line);
+      if (!since || Date.parse(rec.ts) >= since) out.push(rec);
+    } catch { /* 半截行 */ }
+  }
+  out.sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts));
+  return out.slice(0, limit);
+}
 
 function cacheGet(key) {
   const hit = cache.get(key);
@@ -118,11 +198,24 @@ async function fetchVia(base, pathAndQuery, init, timeoutMs, method) {
 }
 
 const server = http.createServer(async (req, res) => {
+  const startedAt = Date.now();
   const origin = `https://${req.headers["x-forwarded-host"] || req.headers.host || "localhost"}`;
   const url = new URL(req.url, origin);
 
   if (url.pathname === "/healthz") {
     return send(res, 200, { "content-type": "text/plain" }, "ok");
+  }
+
+  // 日志查看接口：必须带 LOG_ADMIN_TOKEN；绝不在公开页面暴露日志或 query。
+  if (url.pathname === "/__admin/logs") {
+    if (!LOG_ADMIN_TOKEN) return send(res, 404, { "content-type": "text/plain" }, "not found");
+    const auth = String(req.headers.authorization || "");
+    const given = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+    if (!safeTokenEqual(given, LOG_ADMIN_TOKEN)) {
+      return send(res, 401, { "content-type": "application/json", "cache-control": "no-store" }, JSON.stringify({ error: "unauthorized" }));
+    }
+    const logs = await readRecentLogs(url);
+    return send(res, 200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }, JSON.stringify({ count: logs.length, logs }));
   }
 
   const key = `${req.method} ${url.pathname}${url.search}`;
@@ -132,6 +225,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "GET") {
     const c = cacheGet(key);
     if (c && c.fresh) {
+      recordAccess(req, url, c.entry.status, startedAt, { cache: "HIT" });
       return send(res, c.entry.status, { ...c.entry.headers, "x-mirror-cache": "HIT" }, c.entry.body);
     }
     if (c) stale = c.entry;
@@ -195,8 +289,10 @@ const server = http.createServer(async (req, res) => {
 
   if (!upstream) {
     if (stale) {
+      recordAccess(req, url, stale.status, startedAt, { cache: "STALE", error: lastErr });
       return send(res, stale.status, { ...stale.headers, "x-mirror-cache": "STALE", "cache-control": "no-store" }, stale.body);
     }
+    recordAccess(req, url, 503, startedAt, { cache: "MISS", error: lastErr });
     return send(res, 503, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
       fallbackHtml(origin, `${url.pathname}${url.search}`, lastErr || "upstream failed"));
   }
@@ -223,6 +319,7 @@ const server = http.createServer(async (req, res) => {
   if (!isHtml) {
     const buf = Buffer.from(await upstream.arrayBuffer());
     if (cacheable) cachePut(key, { status: upstream.status, headers: outHeaders, body: buf, expires: Date.now() + CACHE_TTL_MS });
+    recordAccess(req, url, upstream.status, startedAt, { cache: "MISS", via: fromRelay ? "relay" : "primary" });
     return send(res, upstream.status, { ...outHeaders, "x-mirror-cache": "MISS" }, buf);
   }
 
@@ -232,6 +329,7 @@ const server = http.createServer(async (req, res) => {
   text = rewriteHtml(text, origin);
   const buf = Buffer.from(text, "utf8");
   if (cacheable) cachePut(key, { status: upstream.status, headers: outHeaders, body: buf, expires: Date.now() + CACHE_TTL_MS });
+  recordAccess(req, url, upstream.status, startedAt, { cache: "MISS", via: fromRelay ? "relay" : "primary" });
   send(res, upstream.status, { ...outHeaders, "x-mirror-cache": "MISS" }, buf);
 });
 
